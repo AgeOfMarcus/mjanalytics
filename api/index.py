@@ -8,6 +8,8 @@ I've had to migrate database host, and sadly the new host is signifigantly slowe
 from flask import Flask, jsonify, request, render_template, redirect, session
 from flask_cors import CORS
 from sqlalchemy import create_engine, text
+from sqlalchemy.exc import OperationalError
+from sqlalchemy.pool import NullPool
 import os, datetime, sqlalchemy
 import pymysql
 
@@ -18,9 +20,7 @@ class ReplDBSQL:
         self.db_uri = db_uri
         self.engine = create_engine(
             db_uri,
-            pool_size=3,
-            max_overflow=0,
-            pool_recycle=300,
+            poolclass=NullPool,
             pool_pre_ping=True,
         )
 
