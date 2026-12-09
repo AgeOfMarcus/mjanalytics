@@ -1,160 +1,217 @@
-'''
-The majority of this code was written by @rafrafraf, my old coding partner who is busy fighting for his country.
+import base64
+import datetime
+import json
+import os
 
-The code has been **very** slightly modified by me (@MarcusWeinberger) to make it work again although not all of it may be functional. 
-
-I've had to migrate database host, and sadly the new host is signifigantly slower.
-'''
-from flask import Flask, jsonify, request, render_template, redirect, session
+import firebase_admin
+from firebase_admin import credentials, firestore
+from flask import Flask, jsonify, redirect, render_template, request, session
 from flask_cors import CORS
-from sqlalchemy import create_engine, text
-from sqlalchemy.exc import OperationalError
-from sqlalchemy.pool import NullPool
-import os, datetime, sqlalchemy
-import pymysql
 
-pymysql.install_as_MySQLdb()
+"""Originally written by @rafrafraf and later maintained by @MarcusWeinberger."""
 
-class ReplDBSQL:
-    def __init__(self, db_uri: str):
-        self.db_uri = db_uri
-        self.engine = create_engine(
-            db_uri,
-            poolclass=NullPool,
-            pool_pre_ping=True,
-        )
 
-    def run(self, query: str, vals: dict | None = None) -> list[dict]:
-        params = vals or {}
-        with self.engine.begin() as conn:
-            result = conn.execute(text(query), params)
-            if result.returns_rows:
-                return [dict(row._mapping) for row in result.fetchall()]
-            return []
+def from_env(name: str):
+    enc = os.getenv(name)
+    if enc:
+        dec = base64.b64decode(enc).decode()
+        conf = json.loads(dec)
+        return credentials.Certificate(conf)
+    return None
+
+
+firebase_app = firebase_admin.initialize_app(from_env("CREDS"))
+db = firestore.client(app=firebase_app)
 
 app = Flask(__name__)
-app.config['SECRET_KEY'] = os.getenv('SECRET_KEY')
-
-# these two should speed up jsonify
-app.config['JSONIFY_PRETTYPRINT_REGULAR'] = False
-app.config['JSON_SORT_KEYS'] = False
+app.config["SECRET_KEY"] = os.getenv("SECRET_KEY")
+app.config["JSONIFY_PRETTYPRINT_REGULAR"] = False
+app.config["JSON_SORT_KEYS"] = False
 
 CORS(app)
-db = ReplDBSQL(os.getenv("DB_URI"))
-
-db.run('''
-CREATE TABLE IF NOT EXISTS hits (
-    ID INTEGER PRIMARY KEY AUTO_INCREMENT,
-    Domain TEXT NOT NULL,
-    Route TEXT NOT NULL,
-    Timestamp INTEGER NOT NULL,
-    Browser TEXT,
-    Location TEXT,
-    Device TEXT,
-    Referrer TEXT
-)
-''')
-
-db.run('''
-CREATE TABLE IF NOT EXISTS domains (
-    ID INTEGER PRIMARY KEY AUTO_INCREMENT,
-    Domain TEXT NOT NULL,
-    User TEXT
-)
-''')
 
 
-@app.route('/')
+def hit_collection(domain: str):
+    return db.collection("domains").document(domain).collection("hits")
+
+
+def get_hits(domain: str, start: int | None = None, end: int | None = None) -> list[dict]:
+    hits = hit_collection(domain)
+    if start is not None:
+        hits = hits.where("Timestamp", ">=", start)
+    if end is not None:
+        hits = hits.where("Timestamp", "<=", end)
+
+    documents = []
+    for document in hits.stream():
+        hit = document.to_dict() or {}
+        hit.setdefault("ID", document.id)
+        documents.append(hit)
+    return documents
+
+
+def matches_filter(hit: dict, key: str, op: str, expected) -> bool:
+    actual = hit.get(key)
+    if actual is None or expected is None:
+        return False
+    if op == "=":
+        return actual == expected
+    if op == "!=":
+        return actual != expected
+    if op == ">=":
+        return actual >= expected
+    if op == "<=":
+        return actual <= expected
+    return False
+
+
+@app.route("/")
 def app_index():
-    return redirect('https://analytics.marcusj.org/analytics.marcusj.org')
+    return redirect("https://analytics.marcusj.org/analytics.marcusj.org")
 
-@app.route('/<domain>')
+
+@app.route("/<domain>")
 def app_get(domain):
-    return render_template('base.html', home=(domain == 'analytics.marcusj.org'))
+    return render_template("base.html", home=(domain == "analytics.marcusj.org"))
 
-@app.route('/getAllVisits/<domain>')
+
+@app.route("/getAllVisits/<domain>")
 def getAllVisits(domain):
-    visits = db.run('SELECT COUNT(CASE WHEN Domain != Referrer THEN 1 END) as visits FROM hits WHERE Domain = :domain;', {'domain':domain})
+    visits = sum(
+        1
+        for hit in get_hits(domain)
+        if hit.get("Referrer") is not None and hit["Domain"] != hit["Referrer"]
+    )
+    return jsonify({"visits": [{"visits": visits}]})
 
-    return jsonify({'visits':visits})
 
-@app.route('/daterange', methods=['GET'])
+@app.route("/daterange", methods=["GET"])
 def daterange():
     data = dict(request.args or request.json or request.get_json() or request.form)
-    domain = data['domain']
-    d1 = int(data['d1'])
-    d2 = int(data['d2'])
+    domain = data["domain"]
+    d1 = int(data["d1"])
+    d2 = int(data["d2"])
 
-    check = db.run('SELECT * FROM domains WHERE Domain = :d', {'d': domain})
+    if not db.collection("domains").document(domain).get().exists:
+        return jsonify({"status": 404, "message": "domain not found"})
 
-    if len(check) == 0:
-        return jsonify({'status':404, 'message':'domain not found'})
-    
-    graph = db.run('SELECT Timestamp, COUNT(ID) AS views, COUNT(CASE WHEN Domain != Referrer THEN 1 END) AS visits FROM hits WHERE Domain = :domain AND Timestamp BETWEEN :ts1 AND :ts2 GROUP BY Timestamp', {'domain':domain, 'ts1':d1, 'ts2':d2})
+    graph_by_timestamp = {}
+    info_counts = {}
+    for hit in get_hits(domain, d1, d2):
+        timestamp = hit["Timestamp"]
+        graph = graph_by_timestamp.setdefault(
+            timestamp,
+            {"Timestamp": timestamp, "views": 0, "visits": 0},
+        )
+        graph["views"] += 1
+        if hit.get("Referrer") is not None and hit["Domain"] != hit["Referrer"]:
+            graph["visits"] += 1
 
-    info = db.run('SELECT Route, Browser, Location, Device, Referrer, COUNT(*) as Counter FROM hits WHERE Domain = :domain AND Timestamp BETWEEN :ts1 AND :ts2 GROUP BY Route, Browser, Location, Device, Referrer', {'domain':domain, 'ts1':d1, 'ts2':d2})
+        info_key = tuple(
+            hit.get(key)
+            for key in ("Route", "Browser", "Location", "Device", "Referrer")
+        )
+        info_counts[info_key] = info_counts.get(info_key, 0) + 1
 
-    return jsonify({'status':200, 'graph':graph, 'info':info})
+    graph = sorted(graph_by_timestamp.values(), key=lambda row: row["Timestamp"])
+    info = [
+        {
+            **dict(
+                zip(
+                    ("Route", "Browser", "Location", "Device", "Referrer"),
+                    values,
+                )
+            ),
+            "Counter": count,
+        }
+        for values, count in info_counts.items()
+    ]
+    return jsonify({"status": 200, "graph": graph, "info": info})
 
-@app.route('/analytics.js')
+
+@app.route("/analytics.js")
 def app_analytics():
-    #return "console.log('RIP dupl analytics')"
-    return render_template('analytics.js')
+    return render_template("analytics.js")
 
-@app.route('/setsession', methods=['POST'])
+
+@app.route("/setsession", methods=["POST"])
 def app_setsession():
-    session['user'] = request.form['user']
-    session['user_id'] = request.form['user_id']
-    return redirect(request.form.get('callback', 'https://analytics.marcusj.org/analytics.marcusj.org'))
+    session["user"] = request.form["user"]
+    session["user_id"] = request.form["user_id"]
+    return redirect(request.form.get("callback", "https://analytics.marcusj.org/analytics.marcusj.org"))
 
-@app.route('/clearsession')
+
+@app.route("/clearsession")
 def app_clearsession():
     session.clear()
-    return redirect(request.args.get('callback', 'https://analytics.marcusj.org/analytics.marcusj.org'))
+    return redirect(request.args.get("callback", "https://analytics.marcusj.org/analytics.marcusj.org"))
 
-@app.route('/tos')
+
+@app.route("/tos")
 def app_tos():
-    return 'coming soon'
-@app.route('/privacy')
-def app_privacy():
-    return 'coming soon'
+    return "coming soon"
 
-@app.route('/api/hit', methods=['POST'])
+
+@app.route("/privacy")
+def app_privacy():
+    return "coming soon"
+
+
+@app.route("/api/hit", methods=["POST"])
 def api_hit():
     data = dict(request.form or request.json or request.get_json())
-    if db.run('SELECT Domain FROM domains WHERE Domain = :domain LIMIT 1', {'domain': data['Domain']}) == []:
-        db.run('INSERT INTO domains (Domain) VALUES (:domain)', {'domain': data['Domain']})
-    db.run('INSERT INTO hits (Domain, Route, Timestamp, Browser, Location, Device, Referrer) VALUES (:domain, :route, :ts, :browser, :loc, :device, :ref)', {
-        'domain': data['Domain'],
-        'route': data['Route'],
-        'ts': datetime.datetime.now().replace(minute=0, second=0, microsecond=0).timestamp(),
-        'browser': data.get('Browser'),
-        'loc': data.get('Location'),
-        'device': data.get('Device'),
-        'ref': data.get('Referrer')
-    })
-    return 'ok'
+    domain = data["Domain"]
+    domain_ref = db.collection("domains").document(domain)
+    if not domain_ref.get().exists:
+        domain_ref.set({"Domain": domain})
 
-@app.route('/api/<domain>/query', methods=['POST'])
+    hit_ref = domain_ref.collection("hits").document()
+    hit_ref.set(
+        {
+            "ID": hit_ref.id,
+            "Domain": domain,
+            "Route": data["Route"],
+            "Timestamp": int(
+                datetime.datetime.now()
+                .replace(minute=0, second=0, microsecond=0)
+                .timestamp()
+            ),
+            "Browser": data.get("Browser"),
+            "Location": data.get("Location"),
+            "Device": data.get("Device"),
+            "Referrer": data.get("Referrer"),
+        }
+    )
+    return "ok"
+
+
+@app.route("/api/<domain>/query", methods=["POST"])
 def api_domain_query(domain):
-    valid_keys = ['ID', 'Route', 'Timestamp', 'Browser', 'Location', 'Device', 'Referrer']
-    valid_operaters = ['=', '>=', '<=', '!=']
+    valid_keys = ["ID", "Route", "Timestamp", "Browser", "Location", "Device", "Referrer"]
+    valid_operators = ["=", ">=", "<=", "!="]
     queries = request.json or request.get_json() or []
-    query_list = []
-    values = {}
-    for q in queries:
+    filters = []
+    for query in queries:
         try:
-            if q['key'] in valid_keys and q['op'] in valid_operaters:
-                query_list.append(f'{q["key"]} {q["op"]} :v{len(values)}')
-                values[f'v{len(values)}'] = q['val']
-        except Exception as e:
-            print(f'[!] err formatting query: {e}. Query: {q}')
-    query_string = ' AND '.join(query_list)
-    query = 'SELECT * FROM hits WHERE Domain = :domain' + (' AND ' if not values == {} else '') + query_string
-    res = db.run(query, {'domain': domain, **values})
-    return jsonify(res)
+            if query["key"] in valid_keys and query["op"] in valid_operators:
+                filters.append((query["key"], query["op"], query["val"]))
+        except (KeyError, TypeError) as error:
+            print(f"[!] err formatting query: {error}. Query: {query}")
 
-@app.route('/api/getdomains')
+    hits = get_hits(domain)
+    return jsonify(
+        [
+            hit
+            for hit in hits
+            if all(matches_filter(hit, key, op, expected) for key, op, expected in filters)
+        ]
+    )
+
+
+@app.route("/api/getdomains")
 def api_getdomains():
-    doms = db.run('SELECT DISTINCT Domain FROM hits')
-    return jsonify({'domains': doms})
+    domains = [
+        {"Domain": document.to_dict().get("Domain", document.id)}
+        for document in db.collection("domains").stream()
+    ]
+    return jsonify({"domains": domains})
