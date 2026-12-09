@@ -329,21 +329,9 @@
                     <li>We don't use cookies or collect any personal data. So <b>no cookie banners!</b></li>
                     <li>We will <b>never</b> sell your data! (looking at you google)</li>
                 </ul>
-                <div id='sponsor-widget'></div>
             </div>
         </div>
     </div>
-
-    {% if home %}
-<script src="https://app.sponsor.ninja/widget.js"></script>
-<script>
-  new SponsorNinja({
-    id: '6408d768104011c8c74a0928',
-    target: '#sponsor-widget',
-    position: 'bottom'
-  })
-</script>
-    {% endif %}
 
 <script src='/analytics.js'></script>
 
@@ -411,12 +399,6 @@ $('.search').click(function(event){
     $('ul[role=listbox]').removeClass('hide');
 });
 // /search bar scripts --------------
-
-
-{% if home %} // if on home page
-console.log('home page')
-
-{% endif %}
 
 const infoHtml = $('.info').html();
 function getNewData(d1, d2, oneDay) {
