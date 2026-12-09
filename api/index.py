@@ -13,23 +13,24 @@ import pymysql
 
 pymysql.install_as_MySQLdb()
 
-class ReplDBSQL(object):
+class ReplDBSQL:
     def __init__(self, db_uri: str):
         self.db_uri = db_uri
-        self.engine = create_engine(db_uri, pool_size=5, pool_recycle=3600)
+        self.engine = create_engine(
+            db_uri,
+            pool_size=3,
+            max_overflow=0,
+            pool_recycle=300,
+            pool_pre_ping=True,
+        )
 
-    def run(self, query: str, vals: dict={}):
-        conn = self.engine.connect()
-        query = conn.execute(sqlalchemy.text(query), vals)
-        try:
-            res = query.fetchall()
-        except:
-            res = None
-        conn.commit()
-        conn.close()
-        if res:
-            return [dict(row._mapping) for row in res]
-        return []
+    def run(self, query: str, vals: dict | None = None) -> list[dict]:
+        params = vals or {}
+        with self.engine.begin() as conn:
+            result = conn.execute(text(query), params)
+            if result.returns_rows:
+                return [dict(row._mapping) for row in result.fetchall()]
+            return []
 
 app = Flask(__name__)
 app.config['SECRET_KEY'] = os.getenv('SECRET_KEY')
