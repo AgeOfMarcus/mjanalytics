@@ -8,6 +8,7 @@ I've had to migrate database host, and sadly the new host is signifigantly slowe
 from flask import Flask, jsonify, request, render_template, redirect, session
 from flask_cors import CORS
 from sqlalchemy import create_engine
+from sqlalchemy.text import text
 import os, datetime, sqlalchemy
 import pymysql
 
